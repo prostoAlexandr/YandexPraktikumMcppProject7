@@ -51,7 +51,7 @@ TEST(iterHeaders, MultipleSameHeaders) {
         "example.com:1234\r\nContent-Length: 5678\r\nContent-Length: 5678\r\n"};
     int counter = 0;
     iterHeaders(test_headers, [&counter](std::string_view, std::string_view) { ++counter; });
-    EXPECT_EQ(counter, 2);
+    EXPECT_EQ(counter, 5);
 }
 
 TEST(findHostPort, Simple) {

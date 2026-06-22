@@ -11,6 +11,7 @@
 #include <boost/asio/read_until.hpp>
 #include <boost/asio/use_awaitable.hpp>
 
+#include <cstddef>
 #include <exception>
 #include <iostream>
 #include <print>
@@ -30,17 +31,23 @@ using namespace boost::asio;
 using boost::system::error_code;
 
 constexpr std::string_view delimiter = "\r\n\r\n";
+constexpr size_t max_buffer_size = 2048;
 
 awaitable<void> session(tcp::socket client_socket, io_service &io_service) {
     // code here
     try {
         std::string client_buffer;
-        co_await async_read_until(client_socket, dynamic_buffer(client_buffer), delimiter,
-                                  use_awaitable);
+        size_t header_len =
+            co_await async_read_until(client_socket, dynamic_buffer(client_buffer, max_buffer_size),
+                                      delimiter, use_awaitable);
         auto [host, port] = findHostPort(client_buffer);
-        if (host.empty() || port.empty()) {
-            throw std::runtime_error("Empty host or port");
+        if (host.empty()) {
+            throw std::runtime_error("Empty host");
         }
+        if (port.empty()) {
+            port = "80";
+        }
+        auto content_length = findContentLength(client_buffer);
 
         auto exec = co_await this_coro::executor;
         tcp::resolver resolver(exec);
@@ -49,22 +56,40 @@ awaitable<void> session(tcp::socket client_socket, io_service &io_service) {
         tcp::socket server_socket(io_service);
         co_await async_connect(server_socket, resolve_res, use_awaitable);
         co_await async_write(server_socket, dynamic_buffer(client_buffer), use_awaitable);
+        size_t bytes_left = !content_length.has_value()
+                                ? 0
+                                : content_length.value() - (client_buffer.size() - header_len);
+        while (bytes_left > 0) {
+            client_buffer.clear();
+            size_t bytes_read = co_await async_read(
+                client_socket, dynamic_buffer(client_buffer),
+                transfer_exactly(std::min(max_buffer_size, bytes_left)), use_awaitable);
+            co_await async_write(server_socket, buffer(client_buffer), transfer_exactly(bytes_read),
+                                 use_awaitable);
+            bytes_left -= bytes_read;
+        }
 
         std::string server_buffer;
-        co_await async_read_until(server_socket, dynamic_buffer(server_buffer), delimiter,
-                                  use_awaitable);
-        auto content_length = findContentLength(server_buffer);
+        header_len = co_await async_read_until(server_socket, dynamic_buffer(server_buffer),
+                                               delimiter, use_awaitable);
+        content_length = findContentLength(server_buffer);
         if (!content_length.has_value()) {
             throw std::runtime_error("No content length in answer");
         }
-
-        // server_buffer already contains beginning of our data
-        int bytes_left = content_length.value() -
-                         (server_buffer.size() - server_buffer.find(delimiter) - delimiter.size());
-        co_await async_read(server_socket, dynamic_buffer(server_buffer),
-                            transfer_at_least(bytes_left), use_awaitable);
         co_await async_write(client_socket, buffer(server_buffer),
                              transfer_exactly(server_buffer.size()), use_awaitable);
+
+        // server_buffer already contains beginning of our data
+        bytes_left = content_length.value() - (server_buffer.size() - header_len);
+        while (bytes_left > 0) {
+            server_buffer.clear();
+            size_t bytes_read = co_await async_read(
+                server_socket, dynamic_buffer(server_buffer),
+                transfer_exactly(std::min(bytes_left, max_buffer_size)), use_awaitable);
+            co_await async_write(client_socket, buffer(server_buffer), transfer_exactly(bytes_read),
+                                 use_awaitable);
+            bytes_left -= bytes_read;
+        }
 
         server_socket.close();
     } catch (const std::exception &ex) {
@@ -88,9 +113,14 @@ private:
     void do_accept() {
         acceptor_.async_accept(socket_, [this](error_code ec) {
             // code here
-            co_spawn(io_service_, session(std::move(socket_), io_service_), boost::asio::detached);
-            socket_ = tcp::socket(io_service_);
-            do_accept();
+            if (!ec) {
+                co_spawn(io_service_, session(std::move(socket_), io_service_),
+                         boost::asio::detached);
+                socket_ = tcp::socket(io_service_);
+                do_accept();
+            } else {
+                throw std::runtime_error(std::format("Error accepting {}", ec.to_string()));
+            }
         });
     }
 
